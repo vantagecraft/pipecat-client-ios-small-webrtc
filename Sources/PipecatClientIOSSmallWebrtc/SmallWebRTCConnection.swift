@@ -75,6 +75,11 @@ final class SmallWebRTCConnection: NSObject {
             // interface (for example, Wi-Fi to cellular). Newly discovered
             // candidates use the existing trickle-ICE signaling path.
             config.continualGatheringPolicy = .gatherContinually
+            // Keep every eligible interface available to ICE and probe a
+            // backup pair often enough for an active call to move between
+            // Wi-Fi and cellular without waiting for the old pair to time out.
+            config.candidateNetworkPolicy = .all
+            config.iceBackupCandidatePairPingInterval = 1_000
         }
 
         // Define media constraints. DtlsSrtpKeyAgreement is required to be true to be able to connect with web browsers.
@@ -170,6 +175,10 @@ final class SmallWebRTCConnection: NSObject {
         }
     }
 
+    func restartIce() {
+        self.peerConnection.restartIce()
+    }
+
     func answer(completion: @escaping (_ sdp: RTCSessionDescription) -> Void) {
         let constrains = RTCMediaConstraints(
             mandatoryConstraints: self.mediaConstraints,
@@ -199,6 +208,18 @@ final class SmallWebRTCConnection: NSObject {
 
     func set(remoteSdp: RTCSessionDescription, completion: @escaping (Error?) -> Void) {
         self.peerConnection.setRemoteDescription(remoteSdp, completionHandler: completion)
+    }
+
+    func set(remoteSdp: RTCSessionDescription) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            self.set(remoteSdp: remoteSdp) { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: ())
+                }
+            }
+        }
     }
 
     func set(remoteCandidate: RTCIceCandidate, completion: @escaping (Error?) -> Void) {
@@ -437,7 +458,9 @@ extension SmallWebRTCConnection: RTCPeerConnectionDelegate {
     }
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
-        Logger.shared.debug("peerConnection did discover new ice candidate \(candidate.sdp)")
+        // Candidate SDP contains network addresses. Keep diagnostics useful
+        // without writing those addresses into application logs.
+        Logger.shared.debug("peerConnection did discover a new ice candidate")
         self.delegate?.onNewIceCandidate(iceCandidate: candidate)
     }
 

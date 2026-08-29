@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import PipecatClientIOS
 import OSLog
 import WebRTC
@@ -44,6 +45,15 @@ public class SmallWebRTCTransport: Transport {
     private let flushDelay: TimeInterval = 0.2  // 200ms
     private var waitForIceGathering = false
     private var continualIceGathering = false
+    private var automaticIceRestartOnNetworkChange = false
+    private var networkMonitor: NWPathMonitor?
+    private let networkMonitorQueue = DispatchQueue(
+        label: "ai.pipecat.small-webrtc.network-path"
+    )
+    private var lastNetworkPathSignature: String?
+    private var iceRestartWorkItem: DispatchWorkItem?
+    private var iceRestartInFlight = false
+    private var iceRestartAttemptsSinceConnected = 0
 
     // MARK: - Public
     /// Parameters used to start the bot
@@ -66,12 +76,14 @@ public class SmallWebRTCTransport: Transport {
     public init(
         iceConfig: IceConfig?,
         waitForIceGathering: Bool = false,
-        continualIceGathering: Bool = false
+        continualIceGathering: Bool = false,
+        automaticIceRestartOnNetworkChange: Bool = false
     ) {
         self.audioManager.delegate = self
         self.iceConfig = iceConfig
         self.waitForIceGathering = waitForIceGathering
         self.continualIceGathering = continualIceGathering
+        self.automaticIceRestartOnNetworkChange = automaticIceRestartOnNetworkChange
     }
 
     public func initialize(options: PipecatClientOptions) {
@@ -161,7 +173,7 @@ public class SmallWebRTCTransport: Transport {
         }
     }
 
-    private func negotiate() async throws {
+    private func negotiate(restartingIce: Bool = false) async throws {
         // start connecting
         guard let webrtcClient = self.smallWebRTCConnection else {
             Logger.shared.warn("Unable to negotiate, no peer connection available.")
@@ -172,28 +184,26 @@ public class SmallWebRTCTransport: Transport {
             return
         }
         do {
+            if restartingIce {
+                webrtcClient.restartIce()
+            }
             let sdp = try await webrtcClient.offer()
             var offer = SmallWebRTCSessionDescription(from: sdp)
             offer.pc_id = self.pc_id
+            offer.restart_pc = restartingIce
 
             let answer = try await self.sendOffer(
                 offerBotParams: smallWebRTConnectionParams.webrtcRequestParams,
                 offer: offer
             )
             self.pc_id = answer.pc_id
-
-            webrtcClient.set(
-                remoteSdp: answer.rtcSessionDescription,
-                completion: { error in
-                    if let error = error {
-                        Logger.shared.error("Failed to set remote SDP: \(error.localizedDescription)")
-                    }
-                }
-            )
+            try await webrtcClient.set(remoteSdp: answer.rtcSessionDescription)
         } catch {
             Logger.shared.error("Received error while trying to connect \(error)")
-            self.smallWebRTCConnection = nil
-            self.setState(state: .error)
+            if !restartingIce {
+                self.smallWebRTCConnection = nil
+                self.setState(state: .error)
+            }
             throw error
         }
     }
@@ -226,6 +236,7 @@ public class SmallWebRTCTransport: Transport {
         try await webrtcClient.waitForDataChannelOpen()
 
         self.setState(state: .connected)
+        self.startNetworkMonitorIfNeeded()
 
         try self.sendMessage(message: RTVIMessageOutbound.clientReady())
         self.syncTrackStatus()
@@ -290,6 +301,7 @@ public class SmallWebRTCTransport: Transport {
     }
 
     public func disconnect() async throws {
+        self.stopNetworkMonitor()
         // stop websocket connection
         self.smallWebRTCConnection?.disconnect()
         self.smallWebRTCConnection = nil
@@ -447,6 +459,105 @@ public class SmallWebRTCTransport: Transport {
 
     // MARK: - Private
 
+    private func startNetworkMonitorIfNeeded() {
+        guard self.automaticIceRestartOnNetworkChange, self.networkMonitor == nil else {
+            return
+        }
+        let monitor = NWPathMonitor()
+        self.networkMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            DispatchQueue.main.async { [weak self] in
+                self?.handleNetworkPathUpdate(path)
+            }
+        }
+        monitor.start(queue: self.networkMonitorQueue)
+    }
+
+    private func stopNetworkMonitor() {
+        self.iceRestartWorkItem?.cancel()
+        self.iceRestartWorkItem = nil
+        self.networkMonitor?.cancel()
+        self.networkMonitor = nil
+        self.lastNetworkPathSignature = nil
+        self.iceRestartInFlight = false
+        self.iceRestartAttemptsSinceConnected = 0
+    }
+
+    private func handleNetworkPathUpdate(_ path: NWPath) {
+        let signature = self.networkPathSignature(path)
+        defer { self.lastNetworkPathSignature = signature }
+
+        guard path.status == .satisfied else {
+            return
+        }
+        guard let previous = self.lastNetworkPathSignature, previous != signature else {
+            return
+        }
+        guard self._state == .connected else {
+            return
+        }
+
+        Logger.shared.info("Active network path changed; scheduling ICE restart")
+        self.scheduleIceRestart()
+    }
+
+    private func networkPathSignature(_ path: NWPath) -> String {
+        var interfaces: [String] = []
+        if path.usesInterfaceType(.wifi) { interfaces.append("wifi") }
+        if path.usesInterfaceType(.cellular) { interfaces.append("cellular") }
+        if path.usesInterfaceType(.wiredEthernet) { interfaces.append("wired") }
+        if path.usesInterfaceType(.other) { interfaces.append("other") }
+        return "\(path.status)-\(interfaces.joined(separator: ","))"
+    }
+
+    private func scheduleIceRestart(delay: TimeInterval = 0.35) {
+        guard self.automaticIceRestartOnNetworkChange,
+              self._state == .connected,
+              self.pc_id != nil,
+              self.smallWebRTCConnection != nil,
+              !self.iceRestartInFlight,
+              self.iceRestartAttemptsSinceConnected == 0
+        else {
+            return
+        }
+
+        self.iceRestartWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            Task { await self.performIceRestartIfNeeded() }
+        }
+        self.iceRestartWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func performIceRestartIfNeeded() async {
+        guard self._state == .connected,
+              self.pc_id != nil,
+              self.smallWebRTCConnection != nil,
+              !self.iceRestartInFlight,
+              self.iceRestartAttemptsSinceConnected == 0
+        else {
+            return
+        }
+
+        self.iceRestartInFlight = true
+        self.iceRestartAttemptsSinceConnected += 1
+        self.canSendIceCandidates = false
+        Logger.shared.info("Starting bounded ICE restart on existing peer connection")
+        defer {
+            self.iceRestartInFlight = false
+            self.canSendIceCandidates = true
+            self.flushIceCandidates()
+        }
+
+        do {
+            try await self.negotiate(restartingIce: true)
+            Logger.shared.info("ICE restart offer/answer completed")
+        } catch {
+            Logger.shared.error("ICE restart failed: \(error.localizedDescription)")
+        }
+    }
+
     /// Refresh what we should report as the selected mic.
     private func refreshSelectedMicIfNeeded() {
         let newSelectedMic = getSelectedMic()
@@ -542,6 +653,32 @@ extension SmallWebRTCTransport: SmallWebRTCConnectionDelegate {
     }
 
     func onConnectionStateChanged(state: RTCIceConnectionState) {
+        if state == .connected || state == .completed {
+            DispatchQueue.main.async { [weak self] in
+                self?.iceRestartWorkItem?.cancel()
+                self?.iceRestartWorkItem = nil
+                self?.iceRestartAttemptsSinceConnected = 0
+            }
+        } else if state == .disconnected {
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleIceRestart()
+            }
+        }
+
+        // A failed pair after an established connection gets one bounded ICE
+        // restart opportunity. Report it as transient path loss so the app's
+        // existing recovery deadline remains the terminal authority.
+        if state == .failed,
+           self.automaticIceRestartOnNetworkChange,
+           self._state == .connected,
+           self.iceRestartAttemptsSinceConnected == 0 {
+            self.onIceConnectionStateChanged?(.disconnected)
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleIceRestart(delay: 0)
+            }
+            return
+        }
+
         switch state {
         case .new:
             self.onIceConnectionStateChanged?(.new)
