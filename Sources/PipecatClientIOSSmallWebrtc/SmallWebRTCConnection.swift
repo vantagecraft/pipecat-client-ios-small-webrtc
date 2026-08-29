@@ -211,7 +211,8 @@ final class SmallWebRTCConnection: NSObject {
     }
 
     func set(remoteSdp: RTCSessionDescription) async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
             self.set(remoteSdp: remoteSdp) { error in
                 if let error {
                     continuation.resume(throwing: error)
