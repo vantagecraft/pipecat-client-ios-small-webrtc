@@ -52,7 +52,13 @@ final class SmallWebRTCConnection: NSObject {
         fatalError("SmallWebRTCConnection:init is unavailable")
     }
 
-    required init(iceConfig: IceConfig?, enableCam: Bool, enableMic: Bool, waitForIceGathering: Bool=false) {
+    required init(
+        iceConfig: IceConfig?,
+        enableCam: Bool,
+        enableMic: Bool,
+        waitForIceGathering: Bool = false,
+        continualIceGathering: Bool = false
+    ) {
         self.enableCam = enableCam
         self.enableMic = enableMic
         self.waitForIceGathering = waitForIceGathering
@@ -64,6 +70,12 @@ final class SmallWebRTCConnection: NSObject {
 
         // Unified plan is more superior than planB
         config.sdpSemantics = .unifiedPlan
+        if continualIceGathering {
+            // Keep gathering candidates when iOS changes its active network
+            // interface (for example, Wi-Fi to cellular). Newly discovered
+            // candidates use the existing trickle-ICE signaling path.
+            config.continualGatheringPolicy = .gatherContinually
+        }
 
         // Define media constraints. DtlsSrtpKeyAgreement is required to be true to be able to connect with web browsers.
         let constraints = RTCMediaConstraints(

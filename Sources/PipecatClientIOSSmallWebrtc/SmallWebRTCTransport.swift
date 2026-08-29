@@ -3,6 +3,20 @@ import PipecatClientIOS
 import OSLog
 import WebRTC
 
+/// A dependency-neutral projection of WebRTC's ICE connection state.
+///
+/// Consumers can observe temporary path loss and recovery without importing
+/// the WebRTC binary framework or taking ownership of the peer connection.
+public enum SmallWebRTCIceConnectionState: Sendable {
+    case new
+    case checking
+    case connected
+    case completed
+    case failed
+    case disconnected
+    case closed
+}
+
 /// An RTVI transport to connect with the SmallWebRTCTransport  backend.
 public class SmallWebRTCTransport: Transport {
     private var iceConfig: IceConfig?
@@ -29,6 +43,7 @@ public class SmallWebRTCTransport: Transport {
     private var flushTimeout: Timer?
     private let flushDelay: TimeInterval = 0.2  // 200ms
     private var waitForIceGathering = false
+    private var continualIceGathering = false
 
     // MARK: - Public
     /// Parameters used to start the bot
@@ -37,6 +52,10 @@ public class SmallWebRTCTransport: Transport {
     /// Voice client delegate (used directly by user's code)
     public weak var delegate: PipecatClientIOS.PipecatClientDelegate?
 
+    /// Reports the underlying ICE state while transport ownership remains
+    /// inside Pipecat. This is intentionally observation-only.
+    public var onIceConnectionStateChanged: ((SmallWebRTCIceConnectionState) -> Void)?
+
     /// RTVI inbound message handler (for sending RTVI-style messages to voice client code to handle)
     public var onMessage: ((PipecatClientIOS.RTVIMessageInbound) -> Void)?
 
@@ -44,10 +63,15 @@ public class SmallWebRTCTransport: Transport {
         self.init(iceConfig: nil)
     }
 
-    public init(iceConfig: IceConfig?, waitForIceGathering: Bool=false) {
+    public init(
+        iceConfig: IceConfig?,
+        waitForIceGathering: Bool = false,
+        continualIceGathering: Bool = false
+    ) {
         self.audioManager.delegate = self
         self.iceConfig = iceConfig
         self.waitForIceGathering = waitForIceGathering
+        self.continualIceGathering = continualIceGathering
     }
 
     public func initialize(options: PipecatClientOptions) {
@@ -186,7 +210,8 @@ public class SmallWebRTCTransport: Transport {
             iceConfig: smallWebRTConnectionParams.iceConfig ?? self.iceConfig,
             enableCam: self.options?.enableCam ?? false,
             enableMic: self.options?.enableMic ?? true,
-            waitForIceGathering: self.waitForIceGathering
+            waitForIceGathering: self.waitForIceGathering,
+            continualIceGathering: self.continualIceGathering
         )
         webrtcClient.delegate = self
         webrtcClient.startOrSwitchLocalVideoCapturer(deviceID: self.preferredCamId?.id)
@@ -517,6 +542,26 @@ extension SmallWebRTCTransport: SmallWebRTCConnectionDelegate {
     }
 
     func onConnectionStateChanged(state: RTCIceConnectionState) {
+        switch state {
+        case .new:
+            self.onIceConnectionStateChanged?(.new)
+        case .checking:
+            self.onIceConnectionStateChanged?(.checking)
+        case .connected:
+            self.onIceConnectionStateChanged?(.connected)
+        case .completed:
+            self.onIceConnectionStateChanged?(.completed)
+        case .failed:
+            self.onIceConnectionStateChanged?(.failed)
+        case .disconnected:
+            self.onIceConnectionStateChanged?(.disconnected)
+        case .closed:
+            self.onIceConnectionStateChanged?(.closed)
+        case .count:
+            break
+        @unknown default:
+            break
+        }
         if (state == .failed || state == .closed) && (self._state != .disconnected && self._state != .disconnecting) {
             Task {
                 try await self.disconnect()
